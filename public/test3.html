@@ -1,0 +1,42 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>myterm</title>
+  <link rel="stylesheet" href="xterm/xterm.min.css">
+  <style>
+    :root { --sidebar-w: 240px; --toolbar-h: 40px; --sidebar-bg: #13131b; --toolbar-bg: #16161e; --border: #292e42; --muted: #565b7a; --text: #a9b1d6; --accent: #7aa2f7; --accent-dim: rgba(122,162,247,0.12); --danger: #f7768e; --success: #9ece6a; }
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; }
+    html, body { height: 100%; overflow: hidden; font-family: 'Menlo', 'Consolas', monospace; }
+    #login { display: flex; justify-content: center; align-items: center; height: 100%; background: #13131b; }
+    .login-card { background: #1e1e2e; padding: 48px 40px; border-radius: 16px; text-align: center; box-shadow: 0 16px 48px rgba(0,0,0,0.4); width: 380px; max-width: 90vw; }
+    .login-card .logo { font-size: 28px; color: var(--accent); font-weight: 500; margin-bottom: 8px; }
+    .login-card .sub { color: var(--muted); font-size: 13px; margin-bottom: 28px; }
+    .login-card .row { display: flex; gap: 8px; }
+    .login-card input { flex: 1; padding: 10px 14px; border: 1px solid var(--border); border-radius: 8px; background: #13131b; color: var(--text); font-size: 14px; outline: none; font-family: inherit; }
+    .login-card button { padding: 10px 20px; border: none; border-radius: 8px; background: var(--accent); color: #13131b; font-size: 14px; font-weight: 600; cursor: pointer; font-family: inherit; }
+    .login-card .error { color: var(--danger); margin-top: 14px; font-size: 12px; }
+  </style>
+</head>
+<body>
+  <div id="login">
+    <div class="login-card">
+      <div class="logo">myterm</div>
+      <div class="sub">Persistent web terminal</div>
+      <div class="row">
+        <input type="password" id="token-input" placeholder="Access token" autofocus>
+        <button id="connect-btn">Enter</button>
+      </div>
+      <div class="error" id="error-msg"></div>
+      <div id="dbg" style="margin-top:16px;padding:10px;background:#13131b;border:1px solid #292e42;border-radius:8px;font-size:11px;color:#f7768e;word-break:break-all;">Loading...</div>
+    </div>
+  </div>
+  <script src="xterm/xterm.min.js"></script>
+  <script src="xterm/addon-fit.min.js"></script>
+  <script src="xterm/addon-webgl.min.js"></script>
+  <script>
+    document.getElementById('dbg').textContent = 'JS loaded! Terminal=' + (typeof Terminal);
+  </script>
+</body>
+</html>

@@ -1,0 +1,311 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <title>myterm</title>
+  <link rel="stylesheet" href="xterm/xterm.min.css">
+  <style>
+    :root {
+      --toolbar-h: 40px;
+      --toolbar-bg: #16161e;
+      --border: #292e42;
+      --muted: #565b7a;
+      --text: #a9b1d6;
+      --accent: #7aa2f7;
+      --accent-dim: rgba(122,162,247,0.12);
+      --danger: #f7768e;
+      --success: #9ece6a;
+      --vh: 100%;
+    }
+    *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+    html, body { height: 100%; overflow: hidden; font-family: 'Menlo', 'Consolas', 'Courier New', monospace; }
+    html { -webkit-text-size-adjust: 100%; text-size-adjust: 100%; }
+    #terminal-wrap { overscroll-behavior: contain; }
+    #terminal .xterm-viewport {
+      -webkit-overflow-scrolling: touch; overscroll-behavior-y: contain;
+      touch-action: pan-y;
+    }
+    /* On mobile, raise the scroll container above the canvas and make it the
+       touch target. The canvas sits in .xterm-screen — a sibling of the
+       viewport whose nearest scrollable ancestor is #terminal-wrap
+       (overflow:hidden). So with the canvas on top, touch-action:pan-y never
+       engaged a real scroll and only xterm's manual JS scroll ran (dead-stop,
+       no inertia). Putting the *transparent* viewport on top lets the browser
+       drive native momentum scrolling — the same path a normal scrollable
+       page uses. The capture-phase touchmove stop silences xterm's competing
+       manual handler (stopImmediatePropagation doesn't preventDefault, so the
+       native pan is untouched). Desktop is untouched (canvas stays on top for
+       mouse selection). */
+    @media (max-width: 700px) {
+      #terminal .xterm-viewport {
+        z-index: 10;
+        background: transparent !important;
+        background-color: transparent !important;
+        scrollbar-width: none;
+      }
+      #terminal .xterm-viewport::-webkit-scrollbar { width: 0; height: 0; display: none; }
+    }
+    /* Let the browser handle vertical panning natively (momentum scroll) on
+       touch devices. xterm's renderer layers default to touch-action:none,
+       which forces JS-emulated scrolling and feels sticky. */
+    #terminal .xterm-screen,
+    #terminal .xterm-helpers,
+    #terminal .xterm .xterm-decoration,
+    #terminal canvas {
+      touch-action: pan-y !important;
+    }
+    .tablist { overscroll-behavior: contain; }
+
+    /* ---- Layout ---- */
+    #app {
+      display: flex; flex-direction: column; height: var(--vh, 100%);
+    }
+    #main {
+      display: flex; flex-direction: column; flex: 1; min-height: 0; position: relative;
+    }
+    #terminal-wrap {
+      flex: 1; min-height: 0; position: relative;
+    }
+    #terminal { width: 100%; height: 100%; }
+
+    /* ---- Toolbar ---- */
+    #toolbar {
+      height: var(--toolbar-h); background: var(--toolbar-bg);
+      border-bottom: 1px solid var(--border);
+      display: flex; align-items: center; padding: 0 10px; gap: 8px;
+      flex-shrink: 0; -webkit-user-select: none; user-select: none;
+    }
+    .tb-btn {
+      background: none; border: none; color: var(--muted); cursor: pointer;
+      width: 30px; height: 30px; display: flex; align-items: center; justify-content: center;
+      border-radius: 6px; transition: all 0.12s; font-size: 16px;
+    }
+    .tb-btn:hover { color: var(--text); background: var(--accent-dim); }
+    .tb-btn.active { color: var(--accent); }
+    .tb-sep { width: 1px; height: 18px; background: var(--border); }
+    .tb-status { width: 7px; height: 7px; border-radius: 50%; background: var(--success); }
+    .tb-status.offline { background: var(--danger); }
+    select.tb-sel {
+      -webkit-appearance: none; appearance: none;
+      background: none; border: 1px solid transparent; color: var(--muted);
+      font-family: inherit; font-size: 12px; padding: 3px 22px 3px 8px;
+      border-radius: 5px; cursor: pointer; outline: none;
+    }
+    select.tb-sel:hover { border-color: var(--border); color: var(--text); }
+    .sel-wrap { position: relative; }
+    .sel-wrap::after {
+      content: '▾'; position: absolute; right: 6px; top: 50%; transform: translateY(-50%);
+      color: var(--muted); font-size: 10px; pointer-events: none;
+    }
+
+    /* ---- Tabs (in-toolbar session switcher) ---- */
+    .tablist {
+      display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0;
+      overflow-x: auto; overflow-y: hidden; scrollbar-width: thin;
+    }
+    .tablist::-webkit-scrollbar { height: 0; }
+    .tab {
+      display: flex; align-items: center; gap: 6px;
+      padding: 4px 6px 4px 10px; border-radius: 6px; cursor: pointer;
+      transition: background 0.1s; max-width: 200px; min-width: 0;
+      white-space: nowrap; flex-shrink: 0;
+    }
+    .tab:hover { background: var(--accent-dim); }
+    .tab.active { background: var(--accent-dim); }
+    .tab .tdot {
+      width: 5px; height: 5px; border-radius: 50%; background: var(--success); flex-shrink: 0;
+    }
+    .tab .tname {
+      font-size: 12px; color: var(--text); overflow: hidden;
+      text-overflow: ellipsis; min-width: 0;
+    }
+    .tab.active .tname { color: var(--accent); }
+    .tab .tname-input {
+      font-size: 12px; color: var(--text); background: rgba(0,0,0,0.3);
+      border: 1px solid var(--accent); border-radius: 3px; padding: 1px 6px;
+      outline: none; font-family: inherit; min-width: 60px;
+    }
+    .tab .del-btn {
+      background: none; border: none; color: var(--muted); cursor: pointer;
+      width: 18px; height: 18px; display: flex; align-items: center; justify-content: center;
+      border-radius: 4px; font-size: 14px; flex-shrink: 0; opacity: 0; transition: all 0.12s;
+    }
+    .tab:hover .del-btn { opacity: 1; }
+    .tab .del-btn:hover { color: var(--danger); background: rgba(247,118,142,0.1); }
+    .tab-new {
+      background: none; border: 1px dashed var(--border); color: var(--muted);
+      cursor: pointer; font-family: inherit; font-size: 16px; line-height: 1;
+      width: 26px; height: 26px; display: flex; align-items: center; justify-content: center;
+      border-radius: 6px; flex-shrink: 0; transition: all 0.12s;
+    }
+    .tab-new:hover { border-color: var(--accent); color: var(--accent); }
+
+    /* ---- Mobile hidden input ---- */
+    #mobile-input {
+      position: absolute; left: -9999px; top: -9999px;
+      width: 1px; height: 1px; opacity: 0; border: none;
+      background: transparent; color: transparent; font-size: 16px;
+      padding: 0; outline: none; resize: none;
+    }
+    @media (max-width: 700px) {
+      #mobile-input {
+        position: absolute; left: 0; top: 0;
+        width: 1px; height: 1px; opacity: 0;
+      }
+    }
+
+    /* ---- Mobile menu group (trigger + shortcut circles, one unit) ----
+       The ≡ trigger and the expanded shortcut circles are a single group:
+       they move together when dragged. The group is the drag handle's
+       positioning root, so dragging the trigger relocates the whole menu. */
+    #menu-group {
+      position: absolute; right: 10px; bottom: 12px; z-index: 50;
+      display: none; flex-direction: column; align-items: center; gap: 8px;
+      -webkit-user-select: none; user-select: none;
+    }
+    @media (max-width: 700px) {
+      #menu-group { display: flex; }
+    }
+
+    /* Shortcut circles: no shared frame — each button is its own circle. */
+    #key-pop {
+      display: none; grid-template-columns: repeat(2, 44px); gap: 8px;
+      justify-content: center; max-height: 60vh; overflow-y: auto;
+    }
+    #key-pop.visible { display: grid; }
+    .kp-item {
+      display: flex; align-items: center; justify-content: center;
+      width: 44px; height: 44px; border-radius: 50%;
+      background: var(--toolbar-bg); border: 1px solid var(--border);
+      color: var(--text); font-size: 15px; cursor: pointer;
+      box-shadow: 0 2px 8px rgba(0,0,0,0.35);
+      -webkit-tap-highlight-color: transparent; touch-action: manipulation;
+    }
+    .kp-item.active { background: var(--accent-dim); color: var(--accent); border-color: var(--accent); }
+
+    /* ---- Mobile menu trigger button ---- */
+    #mobile-paste-btn {
+      position: relative; flex: 0 0 auto; display: flex;
+      align-items: center; justify-content: center;
+      width: 42px; height: 42px;
+      background: var(--accent); color: #13131b; border: none; border-radius: 50%;
+      font-size: 18px; cursor: pointer; font-family: inherit;
+      box-shadow: 0 2px 12px rgba(0,0,0,0.4); touch-action: none;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #mobile-paste-btn.dragging { transform: scale(1.12); box-shadow: 0 4px 18px rgba(0,0,0,0.55); }
+
+    /* ---- Copy toast (long-press feedback) ---- */
+    #copy-toast {
+      position: absolute; left: 50%; bottom: 84px; transform: translate(-50%, 8px);
+      z-index: 70; padding: 7px 16px; border-radius: 18px;
+      background: rgba(20,20,28,0.92); border: 1px solid var(--border);
+      color: var(--text); font-size: 13px; font-family: inherit;
+      opacity: 0; pointer-events: none; transition: opacity .15s, transform .15s;
+      white-space: nowrap;
+    }
+    #copy-toast.visible { opacity: 1; transform: translate(-50%, 0); }
+
+    /* ---- Login ---- */
+    #login {
+      display: flex; justify-content: center; align-items: center; height: var(--vh, 100%);
+      background: #13131b;
+    }
+    .login-card {
+      background: #1e1e2e; padding: 48px 40px; border-radius: 16px; text-align: center;
+      box-shadow: 0 16px 48px rgba(0,0,0,0.4); width: 380px; max-width: 90vw;
+    }
+    .login-card .logo { font-size: 28px; color: var(--accent); font-weight: 500; margin-bottom: 8px; }
+    .login-card .sub { color: var(--muted); font-size: 13px; margin-bottom: 28px; }
+    .login-card .row { display: flex; gap: 8px; }
+    .login-card input {
+      flex: 1; padding: 10px 14px; border: 1px solid var(--border); border-radius: 8px;
+      background: #13131b; color: var(--text); font-size: 14px; outline: none;
+      font-family: inherit; transition: border-color 0.15s;
+    }
+    .login-card input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
+    .login-card button {
+      padding: 10px 20px; border: none; border-radius: 8px;
+      background: var(--accent); color: #13131b; font-size: 14px; font-weight: 600;
+      cursor: pointer; font-family: inherit; transition: opacity 0.15s;
+    }
+    .login-card button:hover { opacity: 0.9; }
+    .login-card .error { color: var(--danger); margin-top: 14px; font-size: 12px; }
+
+    /* ---- Mobile ---- */
+    @media (max-width: 700px) {
+      :root { --toolbar-h: 44px; }
+      .sel-wrap { display: none !important; }
+      #terminal { font-size: 12px; }
+      .login-card { padding: 32px 24px; }
+      .login-card .logo { font-size: 24px; }
+      .login-card .row { flex-direction: column; }
+      .login-card button { padding: 12px; }
+      /* Tabs: bigger touch targets; the × close button is hover-only on
+         desktop, so on touch (no hover) it must be always visible or tabs
+         can't be closed. */
+      .tablist { gap: 4px; padding: 0 2px; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
+      .tab { padding: 6px 6px 6px 10px; max-width: 130px; }
+      .tab .tname { font-size: 13px; }
+      .tab .del-btn { opacity: 1; width: 22px; height: 22px; font-size: 15px; }
+      .tab-new { width: 30px; height: 30px; font-size: 18px; }
+      .tb-btn { width: 32px; height: 32px; font-size: 18px; }
+    }
+  </style>
+</head>
+<body>
+  <div id="login">
+    <div class="login-card">
+      <div class="logo">myterm</div>
+      <div class="sub">Persistent web terminal</div>
+      <div class="row">
+        <input type="password" id="token-input" placeholder="Access token" autofocus>
+        <button id="connect-btn">Enter</button>
+      </div>
+      <div class="error" id="error-msg"></div>
+      <div id="dbg" style="margin-top:16px;padding:10px;background:#13131b;border:1px solid #292e42;border-radius:8px;font-size:11px;color:#f7768e;font-family:monospace;word-break:break-all;">Loading...</div>
+    </div>
+  </div>
+
+  <div id="app" style="display:none">
+    <div id="toolbar">
+      <div class="tablist" id="tab-list"></div>
+      <button class="tab-new" id="new-btn" title="New Terminal">+</button>
+      <span class="tb-sep"></span>
+      <div class="sel-wrap">
+        <select class="tb-sel" id="theme-sel"></select>
+      </div>
+      <button class="tb-btn" id="fit-btn" title="自动适配窗口大小">⤢</button>
+      <div class="tb-status" id="status-dot"></div>
+    </div>
+    <div id="main">
+      <div id="terminal-wrap">
+        <div id="terminal"></div>
+        <!-- Hidden input for mobile keyboard & clipboard -->
+        <textarea id="mobile-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-gramm="false"></textarea>
+        <div id="menu-group">
+          <div id="key-pop">
+            <div class="kp-item" data-key="PASTE" title="粘贴">粘贴</div>
+            <div class="kp-item" data-key="BS" title="删除（长按）">⌫</div>
+            <div class="kp-item" data-key="UP" title="上">↑</div>
+            <div class="kp-item" data-key="DOWN" title="下">↓</div>
+            <div class="kp-item" data-key="LEFT" title="左">←</div>
+            <div class="kp-item" data-key="RIGHT" title="右">→</div>
+            <div class="kp-item" data-key="TAB" title="Tab">Tab</div>
+            <div class="kp-item" data-key="ESC" title="Esc">Esc</div>
+            <div class="kp-item" data-key="CTRLC" title="Ctrl+C 中断">^C</div>
+          </div>
+          <div id="mobile-paste-btn" title="菜单">≡</div>
+        </div>
+        <div id="copy-toast"></div>
+      </div>
+    </div>
+  </div>
+
+  <script src="xterm/xterm.min.js"></script>
+  <script src="xterm/addon-fit.min.js"></script>
+  <script src="xterm/addon-webgl.min.js"></script>
+  <script src="main.js"></script>
+</body>
+</html>

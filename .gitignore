@@ -1,0 +1,6 @@
+node_modules/
+.myterm-token
+.env
+*.log
+.DS_Store
+.git-credentials
