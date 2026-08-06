@@ -104,6 +104,23 @@ journalctl --user -u myterm -f        # logs
 - Failed-auth rate limiting: 5 failures per 5 minutes per IP.
 - WebSocket payload cap: 16 KiB per message.
 
+## File transfer
+
+Browser ↔ server-shell file transfer over HTTP on the same port, scoped to a
+session and token-authed (`X-Myterm-Token` header — never in the URL).
+
+- **Upload** — `⤴` button (or drag files onto the terminal) picks files; the
+  raw bytes are streamed to `POST /upload?session=&name=` and written into the
+  session's *current* working directory (it follows `cd`). The path is echoed
+  into the terminal when done. Duplicate names auto-suffix (`-1`, `-2`…).
+- **Download** — `⤓` button prompts for a server path (prefilled with the
+  current terminal selection); `GET /download?session=&path=` streams the file
+  back. Relative paths resolve against the session cwd.
+- Upload size cap: `MAX_UPLOAD_MB` env var (default 512 MiB), 413 on overflow.
+
+Since the user already has a full shell, downloading any readable file is not a
+new capability; the only boundary is the token.
+
 ## Project layout
 
 ```

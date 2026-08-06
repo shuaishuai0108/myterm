@@ -20,6 +20,7 @@
     const loginEl = $('login'), appEl = $('app');
     const tokenInput = $('token-input'), connectBtn = $('connect-btn'), errorMsg = $('error-msg');
     const themeSel = $('theme-sel'), statusDot = $('status-dot'), fitBtn = $('fit-btn');
+    const uploadBtn = $('upload-btn'), downloadBtn = $('download-btn'), fileInput = $('file-input');
     const tabList = $('tab-list');
     const newBtn = $('new-btn');
 
@@ -516,6 +517,65 @@
       }
     });
 
+    // ---- File transfer (upload / download) ----
+    // POST /upload with the raw file as the request body (XHR for progress),
+    // GET /download via fetch + Blob. Both auth with the token in a header so
+    // it never lands in URLs/logs. Uploads land in the session's current cwd
+    // and the server echoes the path into the terminal.
+    function uploadFiles(files) {
+      if (!currentToken || !currentSession) { showToast('未连接'); return; }
+      for (const f of Array.from(files)) {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', `/upload?session=${encodeURIComponent(currentSession)}&name=${encodeURIComponent(f.name)}`);
+        xhr.setRequestHeader('X-Myterm-Token', currentToken);
+        xhr.upload.onprogress = (e) => {
+          if (e.lengthComputable) showToast(`上传 ${f.name} ${Math.round(e.loaded / e.total * 100)}%`);
+        };
+        xhr.onload = () => {
+          if (xhr.status === 200) showToast(`${f.name} 上传完成`);
+          else if (xhr.status === 413) showToast('文件过大');
+          else showToast('上传失败 ' + xhr.status);
+        };
+        xhr.onerror = () => showToast('上传失败');
+        xhr.send(f);
+      }
+    }
+    uploadBtn.addEventListener('click', () => fileInput.click());
+    fileInput.addEventListener('change', () => {
+      if (fileInput.files.length) uploadFiles(fileInput.files);
+      fileInput.value = '';
+    });
+    // Drag-and-drop onto the terminal area (desktop).
+    wrap.addEventListener('dragover', (e) => { if (e.dataTransfer) { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; } });
+    wrap.addEventListener('drop', (e) => {
+      if (e.dataTransfer && e.dataTransfer.files.length) { e.preventDefault(); uploadFiles(e.dataTransfer.files); }
+    });
+
+    downloadBtn.addEventListener('click', async () => {
+      if (!currentToken || !currentSession) { showToast('未连接'); return; }
+      // Prefill with the current selection (xterm selection), if any.
+      let p = term ? term.getSelection().trim() : '';
+      p = (prompt('下载文件路径（服务器，可相对当前目录）', p) || '').trim();
+      if (!p) return;
+      try {
+        const r = await fetch(`/download?session=${encodeURIComponent(currentSession)}&path=${encodeURIComponent(p)}`, {
+          headers: { 'X-Myterm-Token': currentToken },
+        });
+        if (!r.ok) { showToast('下载失败 ' + r.status); return; }
+        const blob = await r.blob();
+        let name = p;
+        const cd = r.headers.get('content-disposition') || '';
+        const m = cd.match(/filename="?([^"]+)"?/);
+        if (m) { try { name = decodeURIComponent(m[1]); } catch (_) {} }
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = name.split('/').pop();
+        document.body.appendChild(a); a.click(); a.remove();
+        URL.revokeObjectURL(a.href);
+        showToast('已下载 ' + a.download);
+      } catch (_) { showToast('下载失败'); }
+    });
+
     // ---- Keyboard-safe viewport (mobile) ----
     // On iOS the soft keyboard overlays the page without firing window
     // resize, so the terminal bottom stays hidden behind it. Bind the app
@@ -718,6 +778,9 @@
               sessions.set(s.id, { id: s.id, name: s.name, active: s.active });
             }
             updateTabs();
+          } else if (msg.type === 'notice') {
+            // Server-side line (e.g. upload result) — render it in-place.
+            if (term) term.write(msg.text);
           }
         } catch (e) {
           term.write(ev.data);

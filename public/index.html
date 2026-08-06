@@ -276,6 +276,8 @@
       <div class="sel-wrap">
         <select class="tb-sel" id="theme-sel"></select>
       </div>
+      <button class="tb-btn" id="upload-btn" title="上传文件">⤴</button>
+      <button class="tb-btn" id="download-btn" title="下载文件">⤓</button>
       <button class="tb-btn" id="fit-btn" title="自动适配窗口大小">⤢</button>
       <div class="tb-status" id="status-dot"></div>
     </div>
@@ -284,6 +286,7 @@
         <div id="terminal"></div>
         <!-- Hidden input for mobile keyboard & clipboard -->
         <textarea id="mobile-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-gramm="false"></textarea>
+        <input type="file" id="file-input" multiple style="display:none">
         <div id="menu-group">
           <div id="key-pop">
             <div class="kp-item" data-key="PASTE" title="粘贴">粘贴</div>

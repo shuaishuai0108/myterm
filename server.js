@@ -3,6 +3,8 @@ const http = require('http');
 const WebSocket = require('ws');
 const pty = require('node-pty');
 const path = require('path');
+const fs = require('fs');
+const os = require('os');
 const crypto = require('crypto');
 
 const PORT = parseInt(process.env.PORT, 10) || 3000;
@@ -244,6 +246,93 @@ wss.on('connection', (ws, req) => {
 
 process.on('SIGTERM', () => { for (const s of sessions.values()) s.ptyProcess.kill('SIGHUP'); server.close(); });
 process.on('SIGINT', () => { for (const s of sessions.values()) s.ptyProcess.kill('SIGHUP'); server.close(); });
+
+// ==================== File transfer (upload / download) ====================
+// Same token auth as the WebSocket, scoped to a session. The request body of
+// POST /upload is the raw file bytes (streamed straight to disk — no multipart
+// parser / extra dependency). Files land in the session's *current* working
+// directory (we read /proc/<pid>/cwd so it follows `cd`), and a notice is
+// echoed into the terminal so the user can immediately use the file.
+const MAX_UPLOAD_BYTES = (parseInt(process.env.MAX_UPLOAD_MB, 10) || 512) * 1024 * 1024;
+
+function safeEqualStr(a, b) {
+  const ab = Buffer.from(a), bb = Buffer.from(b);
+  if (ab.length !== bb.length || ab.length === 0) return false;
+  return crypto.timingSafeEqual(ab, bb);
+}
+
+// Resolve the pty's current working directory (Linux). Falls back to $HOME
+// if the process exited or /proc isn't readable.
+function sessionCwd(s) {
+  try { return fs.realpathSync(`/proc/${s.ptyProcess.pid}/cwd`); }
+  catch (_) { return process.env.HOME || os.tmpdir(); }
+}
+
+function safeFileName(name) {
+  // basename only, then strip anything that isn't word/./-/_ — stops paths
+  // and shell metacharacters from sneaking in via the upload name.
+  return path.basename(name || 'upload').replace(/[^\w.\-]+/g, '_') || 'upload';
+}
+
+function notifySession(s, text) {
+  const msg = JSON.stringify({ type: 'notice', text });
+  for (const ws of s.clients) { try { ws.send(msg); } catch (_) {} }
+}
+
+function fileAuth(req) {
+  const u = new URL(req.url, 'http://x');
+  const token = req.headers['x-myterm-token'] || u.searchParams.get('token');
+  if (!safeEqualStr(token || '', TOKEN)) return null;
+  return sessions.get(u.searchParams.get('session')) || null;
+}
+
+app.post('/upload', (req, res) => {
+  const s = fileAuth(req);
+  if (!s) return res.status(401).end('unauthorized');
+  const u = new URL(req.url, 'http://x');
+  const dir = sessionCwd(s);
+  const ext = path.extname(safeFileName(u.searchParams.get('name')));
+  const stem = path.basename(safeFileName(u.searchParams.get('name')), ext);
+  let target = path.join(dir, stem + ext), n = 1;
+  while (fs.existsSync(target)) { target = path.join(dir, `${stem}-${n}${ext}`); n++; }
+
+  const out = fs.createWriteStream(target);
+  let received = 0, aborted = false;
+  req.on('data', (c) => {
+    received += c.length;
+    if (!aborted && received > MAX_UPLOAD_BYTES) {
+      aborted = true;
+      try { out.destroy(); } catch (_) {}
+      res.status(413).end('file too large');
+      req.destroy();
+    }
+  });
+  req.pipe(out);
+  out.on('finish', () => {
+    if (aborted) return;
+    res.json({ path: target, size: received });
+    notifySession(s, `\r\n\x1b[32m[uploaded ${path.basename(target)} → ${target} (${received} bytes)]\x1b[0m\r\n`);
+  });
+  out.on('error', () => { if (!aborted) { aborted = true; res.status(500).end('write failed'); } });
+});
+
+app.get('/download', (req, res) => {
+  const s = fileAuth(req);
+  if (!s) return res.status(401).end('unauthorized');
+  const u = new URL(req.url, 'http://x');
+  const p = u.searchParams.get('path') || '';
+  // Relative paths resolve against the session's current cwd; absolute paths
+  // are honored as-is. The user already has a full shell, so reading any
+  // file they have permission to read is not a new capability.
+  const full = path.isAbsolute(p) ? p : path.join(sessionCwd(s), p);
+  fs.stat(full, (err, st) => {
+    if (err) return res.status(404).end('not found');
+    if (!st.isFile()) return res.status(400).end('not a file');
+    res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(path.basename(full))}"`);
+    res.setHeader('Content-Type', 'application/octet-stream');
+    fs.createReadStream(full).pipe(res);
+  });
+});
 
 server.listen(PORT, HOST, () => {
   console.log(`myterm running at http://${HOST === '0.0.0.0' ? '0.0.0.0' : HOST}:${PORT}`);
