@@ -1,5 +1,7 @@
 node_modules/
 .myterm-token
+.myterm-state.json
+.myterm-state.json.tmp
 .env
 *.log
 .DS_Store

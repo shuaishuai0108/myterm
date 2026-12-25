@@ -3,19 +3,25 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+  <meta name="theme-color" content="#000000">
   <title>myterm</title>
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="xterm/xterm.min.css">
   <style>
     :root {
       --toolbar-h: 40px;
-      --toolbar-bg: #16161e;
-      --border: #292e42;
-      --muted: #565b7a;
-      --text: #a9b1d6;
+      --toolbar-bg: #000000;
+      --border: #2a2a2a;
+      --muted: #707070;
+      --text: #ffffff;
       --accent: #7aa2f7;
       --accent-dim: rgba(122,162,247,0.12);
       --danger: #f7768e;
       --success: #9ece6a;
+      --panel-bg: #0d0d0d;
+      --row-line: rgba(255,255,255,0.04);
+      --act-hover: rgba(255,255,255,0.08);
       --vh: 100%;
     }
     *, *::before, *::after { margin: 0; padding: 0; box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
@@ -67,7 +73,12 @@
     #terminal-wrap {
       flex: 1; min-height: 0; position: relative;
     }
-    #terminal { width: 100%; height: 100%; }
+    #terminal { width: 100%; height: 100%; position: relative; }
+    /* One pane per session. Background sessions keep their xterm instance
+       alive (and their WebSocket connected) so switching tabs is just a
+       display toggle — no reconnect, no replay, scroll position kept. */
+    .term-pane { position: absolute; inset: 0; display: none; }
+    .term-pane.active { display: block; }
 
     /* ---- Toolbar ---- */
     #toolbar {
@@ -83,6 +94,10 @@
     }
     .tb-btn:hover { color: var(--text); background: var(--accent-dim); }
     .tb-btn.active { color: var(--accent); }
+    /* Close-current-tab button: mobile only, sits flush against the
+       status dot at the toolbar's end. */
+    .tb-close { display: none; }
+    .tb-close:hover { color: var(--danger); }
     .tb-sep { width: 1px; height: 18px; background: var(--border); }
     .tb-status { width: 7px; height: 7px; border-radius: 50%; background: var(--success); }
     .tb-status.offline { background: var(--danger); }
@@ -101,16 +116,23 @@
 
     /* ---- Tabs (in-toolbar session switcher) ---- */
     .tablist {
-      display: flex; align-items: center; gap: 2px; flex: 1; min-width: 0;
+      display: flex; align-items: center; gap: 0; flex: 1; min-width: 0;
       overflow-x: auto; overflow-y: hidden; scrollbar-width: thin;
     }
     .tablist::-webkit-scrollbar { height: 0; }
     .tab {
       display: flex; align-items: center; gap: 6px;
-      padding: 4px 6px 4px 10px; border-radius: 6px; cursor: pointer;
+      padding: 4px 10px; border-radius: 0; cursor: grab;
       transition: background 0.1s; max-width: 200px; min-width: 0;
       white-space: nowrap; flex-shrink: 0;
     }
+    .tab.dragging { opacity: 0.45; cursor: grabbing; }
+    .tab.dragging * { pointer-events: none; }
+    .tab::after {
+      content: '·'; color: var(--muted); font-size: 16px; line-height: 0;
+      margin-left: 8px; opacity: 0.7; flex-shrink: 0;
+    }
+    .tab:last-child::after { display: none; }
     .tab:hover { background: var(--accent-dim); }
     .tab.active { background: var(--accent-dim); }
     .tab .tdot {
@@ -121,6 +143,15 @@
       text-overflow: ellipsis; min-width: 0;
     }
     .tab.active .tname { color: var(--accent); }
+    /* Background-tab activity: pulsing dot while producing output, accent
+       name + dot after a Claude turn finished while you were elsewhere. */
+    .tab .tbusy {
+      width: 6px; height: 6px; border-radius: 50%; background: var(--accent);
+      flex-shrink: 0; animation: tabpulse 1s ease-in-out infinite;
+    }
+    @keyframes tabpulse { 0%,100% { opacity: .25; } 50% { opacity: 1; } }
+    .tab.unread .tname { font-weight: 600; }
+    .tab.unread .tdot { box-shadow: 0 0 0 3px rgba(158,206,106,0.25); }
     .tab .tname-input {
       font-size: 12px; color: var(--text); background: rgba(0,0,0,0.3);
       border: 1px solid var(--accent); border-radius: 3px; padding: 1px 6px;
@@ -130,9 +161,10 @@
       background: none; border: none; color: var(--muted); cursor: pointer;
       width: 18px; height: 18px; display: flex; align-items: center; justify-content: center;
       border-radius: 4px; font-size: 14px; flex-shrink: 0; opacity: 0; transition: all 0.12s;
+      margin-left: auto;
     }
     .tab:hover .del-btn { opacity: 1; }
-    .tab .del-btn:hover { color: var(--danger); background: rgba(247,118,142,0.1); }
+    .tab .del-btn:hover { color: var(--danger); background: rgba(255,255,255,0.10); }
     .tab-new {
       background: none; border: 1px dashed var(--border); color: var(--muted);
       cursor: pointer; font-family: inherit; font-size: 16px; line-height: 1;
@@ -140,6 +172,72 @@
       border-radius: 6px; flex-shrink: 0; transition: all 0.12s;
     }
     .tab-new:hover { border-color: var(--accent); color: var(--accent); }
+
+    /* ---- Mobile tab sidebar (drawer) ----
+       On touch the inline tab strip is cramped and its × button too easy
+       to hit while swiping. Instead a ☰ button opens a left drawer that
+       lists every session as full-width rows — big tap targets, and the
+       close control lives here (deliberate) instead of next to the name. */
+    .tb-tabs { display: none; }
+    #td-overlay {
+      position: absolute; inset: 0; z-index: 65;
+      background: rgba(0,0,0,0.45); opacity: 0;
+      pointer-events: none; transition: opacity .18s;
+    }
+    #td-overlay.open { opacity: 1; pointer-events: auto; }
+    #tab-drawer {
+      position: absolute; top: 0; left: 0; bottom: 0; z-index: 66;
+      width: min(260px, 80vw);
+      background: var(--panel-bg);
+      border-right: 1px solid var(--border);
+      box-shadow: 4px 0 24px rgba(0,0,0,0.4);
+      display: flex; flex-direction: column;
+      transform: translateX(-100%); transition: transform .2s ease;
+      -webkit-user-select: none; user-select: none;
+    }
+    #tab-drawer.open { transform: translateX(0); }
+    .td-head {
+      flex-shrink: 0; display: flex; align-items: center; gap: 6px;
+      padding: 10px 12px; border-bottom: 1px solid var(--border);
+      background: var(--toolbar-bg);
+    }
+    .td-title { flex: 1; font-size: 13px; color: var(--text); }
+    .td-new, .td-close {
+      background: none; border: 1px solid var(--border); color: var(--muted);
+      cursor: pointer; font-family: inherit; border-radius: 6px;
+      width: 28px; height: 28px; font-size: 15px; line-height: 1;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .td-new:hover { border-color: var(--accent); color: var(--accent); }
+    .td-close:hover { color: var(--danger); border-color: var(--danger); }
+    .td-list { flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+    .td-row {
+      display: flex; align-items: center; gap: 10px;
+      padding: 12px 12px; cursor: pointer; border-bottom: 1px solid var(--row-line);
+      transition: background 0.1s;
+    }
+    .td-row.dragging { opacity: 0.45; background: var(--accent-dim); }
+    /* Drag handle for reordering tabs on touch (rows themselves scroll). */
+    .td-grip {
+      flex-shrink: 0; color: var(--muted); font-size: 14px; line-height: 1;
+      padding: 6px 2px; cursor: grab; touch-action: none;
+      -webkit-user-select: none; user-select: none;
+    }
+    .td-grip:active { color: var(--accent); }
+    .td-row:active { background: var(--accent-dim); }
+    .td-row.active { background: var(--accent-dim); }
+    .td-row .td-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--success); flex-shrink: 0; }
+    .td-row .td-name {
+      flex: 1; min-width: 0; font-size: 14px; color: var(--text);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .td-row.active .td-name { color: var(--accent); }
+    .td-row .td-del {
+      background: none; border: none; color: var(--muted); cursor: pointer;
+      width: 30px; height: 30px; flex-shrink: 0; font-size: 17px;
+      border-radius: 6px; display: flex; align-items: center; justify-content: center;
+    }
+    .td-row .td-del:active { color: var(--danger); background: var(--act-hover); }
 
     /* ---- Mobile hidden input ---- */
     #mobile-input {
@@ -183,37 +281,583 @@
       -webkit-tap-highlight-color: transparent; touch-action: manipulation;
     }
     .kp-item.active { background: var(--accent-dim); color: var(--accent); border-color: var(--accent); }
+    .kp-item[data-key="CTRLO"] { font-size: 11px; }
 
     /* ---- Mobile menu trigger button ---- */
     #mobile-paste-btn {
       position: relative; flex: 0 0 auto; display: flex;
       align-items: center; justify-content: center;
       width: 42px; height: 42px;
-      background: var(--accent); color: #13131b; border: none; border-radius: 50%;
+      background: var(--accent); color: #000000; border: none; border-radius: 50%;
       font-size: 18px; cursor: pointer; font-family: inherit;
       box-shadow: 0 2px 12px rgba(0,0,0,0.4); touch-action: none;
       -webkit-tap-highlight-color: transparent;
     }
     #mobile-paste-btn.dragging { transform: scale(1.12); box-shadow: 0 4px 18px rgba(0,0,0,0.55); }
 
+    /* Jump back to the newest output when scrolled up */
+    #jump-bottom {
+      position: absolute; right: 12px; bottom: 64px; z-index: 45;
+      display: none; align-items: center; justify-content: center;
+      width: 36px; height: 36px; border-radius: 50%;
+      background: var(--toolbar-bg); border: 1px solid var(--border);
+      color: var(--muted); font-family: inherit; font-size: 16px; line-height: 1;
+      box-shadow: 0 2px 10px rgba(0,0,0,0.4); cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #jump-bottom.visible { display: flex; }
+    #jump-bottom:hover, #jump-bottom:active { color: var(--accent); border-color: var(--accent); }
+
     /* ---- Copy toast (long-press feedback) ---- */
     #copy-toast {
       position: absolute; left: 50%; bottom: 84px; transform: translate(-50%, 8px);
       z-index: 70; padding: 7px 16px; border-radius: 18px;
-      background: rgba(20,20,28,0.92); border: 1px solid var(--border);
+      background: rgba(0,0,0,0.92); border: 1px solid var(--border);
       color: var(--text); font-size: 13px; font-family: inherit;
       opacity: 0; pointer-events: none; transition: opacity .15s, transform .15s;
       white-space: nowrap;
     }
     #copy-toast.visible { opacity: 1; transform: translate(-50%, 0); }
 
+    /* ---- Mobile paste fallback dialog ----
+       Plain-HTTP LAN access has no Clipboard API (not a secure context), so
+       the ≡ 粘贴 button opens a visible textarea where the OS paste menu
+       works; 发送到终端 forwards the text through bracketed paste. */
+    #paste-box {
+      position: absolute; left: 8px; right: 8px; bottom: 10px; z-index: 75;
+      display: none; flex-direction: column; gap: 8px;
+      background: var(--panel-bg); border: 1px solid var(--border);
+      border-radius: 10px; padding: 10px;
+      box-shadow: 0 -6px 28px rgba(0,0,0,0.55);
+      -webkit-user-select: text; user-select: text;
+    }
+    #paste-box.open { display: flex; }
+    .pb-head {
+      display: flex; align-items: center; justify-content: space-between;
+      font-size: 12px; color: var(--muted);
+      -webkit-user-select: none; user-select: none;
+    }
+    #pb-cancel {
+      background: none; border: none; color: var(--muted); cursor: pointer;
+      font-family: inherit; font-size: 15px; padding: 2px 6px; border-radius: 5px;
+      -webkit-tap-highlight-color: transparent;
+    }
+    #pb-cancel:active { color: var(--danger); background: var(--act-hover); }
+    #paste-area {
+      width: 100%; min-height: 76px; max-height: 32vh; resize: none;
+      background: #0a0a0a; color: var(--text); border: 1px solid var(--border);
+      border-radius: 7px; padding: 8px 10px;
+      font-family: inherit; font-size: 16px; line-height: 1.4;  /* 16px avoids iOS zoom */
+      outline: none; -webkit-user-select: text; user-select: text;
+    }
+    #paste-area:focus { border-color: var(--accent); }
+    #pb-send {
+      align-self: flex-end; background: var(--accent); color: #000000;
+      border: none; border-radius: 7px; padding: 8px 16px;
+      font-family: inherit; font-size: 13px; font-weight: 600;
+      cursor: pointer; -webkit-tap-highlight-color: transparent;
+    }
+    #pb-send:active { opacity: 0.85; }
+
+    /* ---- Selection handles & action bar (mobile text selection) ----
+       xterm paints to <canvas>, so the browser can't place native text
+       cursors. After a long-press seeds a selection we overlay two thin
+       "｜" drag handles (one per endpoint) plus a small action bar with
+       复制/✕. The handles are absolutely positioned over the canvas via
+       computed cell coordinates and repositioned on scroll/resize. */
+    #sel-overlay {
+      position: absolute; inset: 0; z-index: 40;
+      display: none; pointer-events: none;
+    }
+    #sel-overlay.active { display: block; }
+    .sel-handle {
+      position: absolute; pointer-events: auto; touch-action: none;
+      width: 2px; background: var(--accent); border-radius: 1px;
+      -webkit-tap-highlight-color: transparent;
+    }
+    /* Knob (the draggable dot) sits below the bar so it sits clear of the
+       text line. The handle bar itself spans one cell row in height. */
+    .sel-handle::after {
+      content: ''; position: absolute; left: 50%; bottom: -5px;
+      transform: translateX(-50%);
+      width: 15px; height: 15px; border-radius: 50%; background: var(--accent);
+      box-shadow: 0 1px 5px rgba(0,0,0,0.55);
+    }
+    #sel-bar {
+      position: absolute; pointer-events: auto; display: flex; gap: 2px;
+      background: rgba(0,0,0,0.93); border: 1px solid var(--border);
+      border-radius: 9px; padding: 3px; box-shadow: 0 2px 12px rgba(0,0,0,0.5);
+      white-space: nowrap;
+    }
+    #sel-bar button {
+      background: none; border: none; color: var(--text); font-family: inherit;
+      font-size: 13px; padding: 5px 12px; border-radius: 6px; cursor: pointer;
+    }
+    #sel-bar button:active { background: var(--accent-dim); }
+    #sel-bar .sel-copy { color: var(--accent); font-weight: 600; }
+    #sel-bar .sel-cancel { color: var(--muted); padding: 5px 8px; }
+    #sel-bar .sel-cancel:active { color: var(--danger); }
+
+    /* ---- File manager (a pane inside the sidebar) ----
+       The pane fills the drawer body: the body's own padding is dropped
+       while it is active (.cc-body.fm-mode) so the list, not the whole
+       body, is the scroll container. Rows are trimmed for the docked
+       sidebar's ~380px width — timestamps would leave no room for names,
+       so they stay hidden and the size column is narrow. */
+    .cc-body.fm-mode { padding: 0; overflow: hidden; }
+    .cc-pane[data-pane="files"] { height: 100%; }
+    #fm {
+      outline: none;
+      position: relative;
+      display: flex; flex-direction: column;
+      height: 100%; min-height: 0;
+      background: var(--panel-bg);
+      -webkit-user-select: none; user-select: none;
+    }
+    #fm-head {
+      flex-shrink: 0; display: flex; align-items: center; gap: 4px;
+      padding: 5px 8px; border-bottom: 1px solid var(--border);
+      background: var(--toolbar-bg);
+    }
+    #fm-path {
+      flex: 1; min-width: 0; font-size: 11px; color: var(--muted);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+      font-family: inherit;
+    }
+    #fm-actions {
+      flex-shrink: 0; display: flex; gap: 2px; padding: 3px 6px;
+      border-bottom: 1px solid var(--border);
+      overflow-x: auto; scrollbar-width: none;
+    }
+    #fm-actions::-webkit-scrollbar { height: 0; }
+    .fm-btn {
+      background: none; border: none; color: var(--muted); cursor: pointer;
+      font-family: inherit; font-size: 12px; padding: 4px 8px;
+      border-radius: 5px; transition: all 0.12s; white-space: nowrap;
+    }
+    .fm-btn:hover { color: var(--text); background: var(--accent-dim); }
+    .fm-btn:disabled { opacity: 0.4; cursor: default; }
+    .fm-btn:disabled:hover { color: var(--muted); background: none; }
+    #fm-list { flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch; }
+    .fm-row {
+      display: flex; align-items: center; gap: 8px;
+      padding: 7px 10px; cursor: pointer; transition: background 0.1s;
+      border-bottom: 1px solid var(--row-line);
+    }
+    .fm-row:hover { background: var(--accent-dim); }
+    .fm-row.selected { background: var(--accent-dim); }
+    .fm-row.selected .fm-name { color: var(--accent); }
+    .fm-row .fm-ico { flex-shrink: 0; width: 16px; text-align: center; font-size: 13px; }
+    .fm-row .fm-name {
+      flex: 1; min-width: 0; font-size: 13px; color: var(--text);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .fm-row.dir .fm-name { color: var(--accent); }
+    .fm-row .fm-size { flex-shrink: 0; font-size: 11px; color: var(--muted); width: 58px; text-align: right; }
+    .fm-row .fm-time { display: none; }
+    .fm-row .fm-act {
+      flex-shrink: 0; display: flex; gap: 2px; opacity: 0; transition: opacity 0.12s;
+    }
+    .fm-row:hover .fm-act { opacity: 1; }
+    .fm-act button {
+      background: none; border: none; color: var(--muted); cursor: pointer;
+      font-family: inherit; font-size: 12px; padding: 2px 5px; border-radius: 4px;
+    }
+    .fm-act button:hover { color: var(--text); background: var(--act-hover); }
+    .fm-act .fm-del:hover { color: var(--danger); }
+    .fm-empty { padding: 40px 16px; text-align: center; color: var(--muted); font-size: 13px; }
+    .fm-drop {
+      position: absolute; inset: 0; z-index: 5; display: none;
+      align-items: center; justify-content: center;
+      background: rgba(122,162,247,0.15); border: 2px dashed var(--accent);
+      color: var(--accent); font-size: 14px; pointer-events: none;
+    }
+    #fm.dragover .fm-drop { display: flex; }
+    @media (max-width: 700px) {
+      .fm-row { padding: 10px; }
+      .fm-row .fm-act { opacity: 1; }  /* no hover on touch */
+    }
+
+    /* ---- Confirm dialog (close tab) ---- */
+    #confirm-mask {
+      position: fixed; inset: 0; z-index: 90; display: none;
+      align-items: center; justify-content: center;
+      background: rgba(0,0,0,0.55); -webkit-user-select: none; user-select: none;
+    }
+    #confirm-mask.open { display: flex; }
+    #confirm-box {
+      background: var(--panel-bg); border: 1px solid var(--border);
+      border-radius: 10px; padding: 20px 22px 16px; width: 320px; max-width: 86vw;
+      box-shadow: 0 20px 60px rgba(0,0,0,0.5);
+    }
+    #confirm-msg {
+      color: var(--text); font-size: 14px; line-height: 1.5;
+      white-space: pre-wrap; word-break: break-word; margin-bottom: 18px;
+    }
+    .confirm-actions { display: flex; justify-content: flex-end; gap: 8px; }
+    .confirm-actions button {
+      font-family: inherit; font-size: 13px; padding: 7px 16px;
+      border-radius: 7px; cursor: pointer; border: 1px solid var(--border);
+      background: none; color: var(--muted); transition: all 0.12s;
+    }
+    .confirm-actions button:hover { color: var(--text); background: var(--act-hover); }
+    .confirm-actions .confirm-ok {
+      background: var(--danger); border-color: var(--danger); color: #000000; font-weight: 600;
+    }
+    .confirm-actions .confirm-ok:hover { opacity: 0.88; background: var(--danger); color: #000000; }
+
+    /* ---- Claude Code status/history drawer (right side) ---- */
+    #cc-overlay {
+      position: absolute; inset: 0; z-index: 67;
+      background: rgba(0,0,0,0.45); opacity: 0;
+      pointer-events: none; transition: opacity .18s;
+    }
+    #cc-overlay.open { opacity: 1; pointer-events: auto; }
+    #cc-drawer {
+      position: absolute; top: 0; right: 0; bottom: 0; z-index: 68;
+      width: min(390px, 92vw);
+      background: var(--panel-bg);
+      border-left: 1px solid var(--border);
+      box-shadow: -4px 0 24px rgba(0,0,0,0.4);
+      display: flex; flex-direction: column;
+      transform: translateX(100%); transition: transform .2s ease;
+      -webkit-user-select: none; user-select: none;
+    }
+    #cc-drawer.open { transform: translateX(0); }
+    /* Desktop: dock the drawer on the right instead of covering the
+       terminal. #terminal-wrap gives up the same width via margin-right, so
+       xterm re-fits to the narrower area and nothing is hidden. */
+    @media (min-width: 701px) {
+      #cc-drawer {
+        position: fixed; top: var(--toolbar-h); bottom: 0; right: 0;
+        width: 380px; box-shadow: none;
+      }
+      #terminal-wrap.cc-docked { margin-right: 380px; }
+      #cc-overlay { display: none !important; }
+    }
+    /* Stacked composition bars (token channels / context categories). */
+    .cc-stack {
+      display: flex; height: 8px; border-radius: 4px; overflow: hidden;
+      background: var(--row-line); border: 1px solid var(--border); margin: 8px 0 6px;
+    }
+    .cc-seg { height: 100%; min-width: 0; }
+    .cc-seg.sys { background: #7aa2f7; }
+    .cc-seg.msg { background: #9ece6a; }
+    .cc-seg.free { background: #2a2a2a; }
+    .cc-seg.tools { background: #bb9af7; }
+    .cc-seg.skills { background: #e0af68; }
+    .cc-seg.buf { background: #565b7a; }
+    .cc-legend {
+      display: flex; flex-wrap: wrap; gap: 4px 12px;
+      font-size: 11px; color: var(--muted); margin-bottom: 4px;
+    }
+    .cc-legend span { display: inline-flex; align-items: center; gap: 4px; }
+    .cc-legend i {
+      width: 8px; height: 8px; border-radius: 2px; display: inline-block;
+    }
+    .cc-legend i.sys { background: #7aa2f7; }
+    .cc-legend i.msg { background: #9ece6a; }
+    .cc-legend i.free { background: #2a2a2a; }
+    .cc-legend i.tools { background: #bb9af7; }
+    .cc-legend i.skills { background: #e0af68; }
+    .cc-legend i.buf { background: #565b7a; }
+    /* Per-core CPU grid, tool-call counts, and process rows */
+    .cc-coregrid {
+      display: grid; grid-template-columns: repeat(auto-fill, minmax(58px, 1fr));
+      gap: 4px 8px;
+    }
+    .cc-core { display: flex; align-items: center; gap: 4px; font-size: 10px; color: var(--muted); }
+    .cc-core-lbl { width: 12px; text-align: right; flex-shrink: 0; }
+    .cc-core-bar {
+      flex: 1; height: 5px; border-radius: 3px;
+      background: var(--row-line); overflow: hidden;
+    }
+    .cc-core-fill { height: 100%; width: 0; background: var(--success); }
+    .cc-core-fill.warn { background: #e0af68; }
+    .cc-core-fill.high { background: var(--danger); }
+    .cc-toolgrid { display: grid; grid-template-columns: 1fr 1fr; gap: 2px 12px; }
+    .cc-toolrow {
+      display: flex; justify-content: space-between; gap: 8px;
+      font-size: 11px; color: var(--muted);
+    }
+    .cc-toolname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cc-toolcount { color: var(--text); flex-shrink: 0; }
+    .cc-procrow {
+      display: flex; justify-content: space-between; gap: 8px;
+      font-size: 11px; color: var(--muted); padding: 2px 0;
+    }
+    .cc-procrow .cc-procname { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cc-procrow .cc-procval { color: var(--text); flex-shrink: 0; }
+    /* TodoWrite list */
+    .cc-todos { display: flex; flex-direction: column; gap: 4px; }
+    .cc-todo { display: flex; gap: 6px; font-size: 12px; color: var(--text); align-items: flex-start; }
+    .cc-todo-icon { flex-shrink: 0; width: 14px; color: var(--muted); }
+    .cc-todo.completed .cc-todo-text { color: var(--muted); text-decoration: line-through; }
+    .cc-todo.in_progress .cc-todo-icon,
+    .cc-todo.in_progress .cc-todo-text { color: var(--accent); }
+    /* Config rows (skills / MCP / commands / agents / hooks) */
+    .cc-cfgrow {
+      display: flex; flex-direction: column; gap: 1px;
+      padding: 5px 0; border-bottom: 1px solid var(--row-line);
+    }
+    .cc-cfgrow:last-child { border-bottom: none; }
+    .cc-cfgname { font-size: 12px; color: var(--text); word-break: break-all; }
+    .cc-cfgdesc { font-size: 11px; color: var(--muted); word-break: break-word; }
+    .cc-tag {
+      display: inline-block; font-size: 9px; line-height: 1.4; padding: 0 5px;
+      border-radius: 8px; border: 1px solid var(--border);
+      color: var(--muted); margin-left: 6px; vertical-align: middle;
+    }
+    /* settings.json blocks in the 配置 tab */
+    .cc-setfile {
+      margin: 8px 0; border: 1px solid var(--border);
+      border-radius: 8px; overflow: hidden;
+    }
+    .cc-setfile-head {
+      display: flex; align-items: center; gap: 6px;
+      padding: 5px 8px; background: var(--row-line);
+    }
+    .cc-setfile-head .cc-tag { margin-left: 0; }
+    .cc-setfile-path {
+      flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis;
+      white-space: nowrap; font-size: 10px; color: var(--muted);
+    }
+    .cc-setfile-copy {
+      background: none; border: 1px solid var(--border); color: var(--muted);
+      border-radius: 5px; font-family: inherit; font-size: 10px;
+      padding: 2px 7px; cursor: pointer; flex-shrink: 0;
+    }
+    .cc-setfile-copy:hover { color: var(--accent); border-color: var(--accent); }
+    .cc-json {
+      margin: 0; padding: 8px; font-size: 10px; line-height: 1.45;
+      color: var(--text); background: #0a0a0a;
+      max-height: 260px; overflow: auto;
+      white-space: pre-wrap; word-break: break-word;
+    }
+    .cc-path {
+      word-break: break-all; cursor: pointer; color: var(--accent);
+    }
+    .cc-path:hover { text-decoration: underline; }
+    .cc-mono { font-size: 11px; color: var(--muted); }
+    /* ---- Read-only share mode ---- */
+    body.readonly #new-btn, body.readonly #close-btn, body.readonly #files-btn,
+    body.readonly #cc-btn, body.readonly #menu-group,
+    body.readonly #mobile-input, body.readonly .tab-new, body.readonly .td-new,
+    body.readonly .td-close, body.readonly .tablist { display: none !important; }
+    #readonly-banner {
+      display: none; position: fixed; top: 0; left: 50%; transform: translateX(-50%);
+      z-index: 300; background: #e0af68; color: #000; font-size: 12px;
+      padding: 4px 14px; border-radius: 0 0 8px 8px; font-family: inherit;
+    }
+    body.readonly #readonly-banner { display: block; }
+    /* ---- Desktop context menu ---- */
+    #ctx-menu {
+      position: fixed; z-index: 200; display: none; min-width: 148px;
+      background: var(--panel-bg); border: 1px solid var(--border);
+      border-radius: 8px; padding: 4px; box-shadow: 0 8px 24px rgba(0,0,0,.5);
+      font-size: 13px; color: var(--text); font-family: inherit;
+    }
+    #ctx-menu.open { display: block; }
+    #ctx-menu button {
+      display: block; width: 100%; text-align: left; background: none; border: none;
+      color: inherit; font-family: inherit; font-size: 13px; padding: 7px 12px;
+      border-radius: 5px; cursor: pointer;
+    }
+    #ctx-menu button:hover { background: var(--accent-dim); color: var(--accent); }
+    /* ---- History search ---- */
+    #cc-hist-search {
+      width: 100%; margin: 4px 0 8px; padding: 6px 9px; font: inherit; font-size: 12px;
+      color: var(--text); background: #0a0a0a; border: 1px solid var(--border);
+      border-radius: 6px; outline: none;
+    }
+    #cc-hist-search:focus { border-color: var(--accent); }
+    .cc-warn-row { color: #e0af68; font-size: 12px; margin-top: 6px; }
+    .cc-hist-del { color: var(--danger) !important; border-color: var(--danger) !important; }
+    /* ---- System stats ---- */
+    .cc-sys { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+    .cc-sys-row { display: flex; align-items: center; gap: 8px; font-size: 11px; color: var(--muted); }
+    .cc-sys-row .lbl {
+      width: 54px; flex-shrink: 0;
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .cc-sys-bar {
+      flex: 1; height: 6px; border-radius: 3px; background: var(--row-line);
+      overflow: hidden; border: 1px solid var(--border);
+    }
+    .cc-sys-fill { height: 100%; width: 0; background: var(--success); }
+    .cc-sys-fill.warn { background: #e0af68; }
+    .cc-sys-fill.high { background: var(--danger); }
+    .cc-sys-val { width: 96px; text-align: right; flex-shrink: 0; }
+    .cc-head {
+      flex-shrink: 0; display: flex; align-items: center; gap: 6px;
+      padding: 10px 12px; border-bottom: 1px solid var(--border);
+      background: var(--toolbar-bg);
+    }
+    .cc-title { flex: 1; font-size: 13px; color: var(--text); }
+    .cc-hbtn {
+      background: none; border: 1px solid var(--border); color: var(--muted);
+      cursor: pointer; font-family: inherit; border-radius: 6px;
+      width: 28px; height: 28px; font-size: 14px; line-height: 1;
+      display: flex; align-items: center; justify-content: center;
+    }
+    .cc-hbtn:hover { border-color: var(--accent); color: var(--accent); }
+    /* Sidebar section tabs (status / tabs / history / system) */
+    .cc-tabbar {
+      flex-shrink: 0; display: flex; gap: 2px;
+      padding: 6px 8px; border-bottom: 1px solid var(--border);
+      background: var(--toolbar-bg);
+    }
+    .cc-tab {
+      flex: 1; background: none; border: 1px solid transparent;
+      color: var(--muted); font-family: inherit; font-size: 12px;
+      padding: 5px 4px; border-radius: 6px; cursor: pointer;
+      white-space: nowrap;
+    }
+    .cc-tab:hover { color: var(--text); background: var(--row-line); }
+    .cc-tab.active {
+      color: var(--accent); border-color: var(--accent-dim); background: var(--accent-dim);
+    }
+    .cc-pane { display: none; }
+    .cc-pane.active { display: block; }
+    /* Collapsible card sections */
+    .cc-collapse { margin: 10px 0 2px; }
+    .cc-collapse-head {
+      display: flex; align-items: center; gap: 6px; width: 100%;
+      background: none; border: none; padding: 4px 0; margin: 0;
+      font-family: inherit; font-size: 11px; letter-spacing: .5px;
+      color: var(--muted); cursor: pointer; text-align: left;
+    }
+    .cc-collapse-head:hover { color: var(--text); }
+    .cc-collapse-head .cc-caret { width: 10px; flex-shrink: 0; font-size: 9px; }
+    .cc-collapse-body { padding-top: 2px; }
+    .cc-body {
+      flex: 1; min-height: 0; overflow-y: auto;
+      -webkit-overflow-scrolling: touch; padding: 6px 12px 28px;
+    }
+    .cc-section-title {
+      font-size: 11px; color: var(--muted); letter-spacing: .5px;
+      margin: 14px 0 6px;
+    }
+    .cc-card {
+      border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 12px; background: var(--row-line); margin-bottom: 8px;
+    }
+    .cc-row {
+      display: flex; align-items: center; gap: 8px;
+      font-size: 12px; color: var(--text); margin: 5px 0; flex-wrap: wrap;
+    }
+    .cc-row .cc-k { color: var(--muted); min-width: 58px; flex-shrink: 0; }
+    .cc-row .cc-v { overflow-wrap: anywhere; }
+    .cc-bar {
+      height: 8px; border-radius: 4px; background: var(--row-line);
+      overflow: hidden; margin: 9px 0 5px; border: 1px solid var(--border);
+    }
+    .cc-fill { height: 100%; width: 0; background: var(--success); transition: width .3s, background .3s; }
+    .cc-fill.warn { background: #e0af68; }
+    .cc-fill.high { background: var(--danger); }
+    .cc-pct { color: var(--muted); font-size: 11px; }
+    .cc-actions { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 9px; }
+    .cc-actions button {
+      background: none; border: 1px solid var(--border); color: var(--muted);
+      border-radius: 6px; padding: 5px 9px; font-family: inherit;
+      font-size: 12px; cursor: pointer;
+    }
+    .cc-actions button:hover { color: var(--accent); border-color: var(--accent); }
+    .cc-empty { color: var(--muted); font-size: 12px; padding: 8px 0; }
+    /* Project group header in the tab list */
+    .cc-group {
+      display: flex; align-items: center; gap: 6px;
+      padding: 9px 2px 3px; font-size: 10px; letter-spacing: .5px;
+      color: var(--muted); border-bottom: 1px solid var(--row-line);
+    }
+    .cc-group-name {
+      flex: 1; min-width: 0; overflow: hidden;
+      text-overflow: ellipsis; white-space: nowrap;
+    }
+    .cc-group-count { flex-shrink: 0; opacity: .7; }
+    .cc-tabrow {
+      display: flex; align-items: center; gap: 8px; padding: 8px 2px;
+      border-bottom: 1px solid var(--row-line); font-size: 12px;
+      cursor: pointer; color: var(--text);
+    }
+    .cc-tabrow:active { background: var(--accent-dim); }
+    .cc-tabrow.active { color: var(--accent); }
+    .cc-tabrow .grow { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .cc-tabrow .cc-ctx { color: var(--muted); font-size: 11px; flex-shrink: 0; }
+    .cc-dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted); flex-shrink: 0; }
+    .cc-dot.on { background: var(--success); }
+    .cc-dot.busy { background: var(--accent); }
+    .cc-hist {
+      padding: 9px 2px; border-bottom: 1px solid var(--row-line);
+    }
+    .cc-hist-title {
+      font-size: 13px; color: var(--text);
+      overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+    }
+    .cc-hist.current .cc-hist-title { color: var(--accent); }
+    .cc-hist-meta {
+      font-size: 11px; color: var(--muted); margin-top: 3px;
+      display: flex; gap: 8px; flex-wrap: wrap;
+    }
+    .cc-hist-actions { display: flex; gap: 6px; margin-top: 6px; }
+    .cc-hist-actions button {
+      background: none; border: 1px solid var(--border); color: var(--muted);
+      border-radius: 5px; padding: 3px 8px; font-family: inherit;
+      font-size: 11px; cursor: pointer;
+    }
+    .cc-hist-actions button:hover { color: var(--accent); border-color: var(--accent); }
+    /* 对话 tab: prompt/answer turns of the active Claude session */
+    .cc-chat-hint { font-size: 11px; color: var(--muted); margin: 4px 0 6px; }
+    .cc-turn {
+      display: flex; flex-direction: column; gap: 3px;
+      padding: 9px 6px; margin: 0 -6px;
+      border-bottom: 1px solid var(--row-line);
+      cursor: pointer; border-radius: 4px; transition: background 0.1s;
+    }
+    .cc-turn:hover, .cc-turn:active { background: var(--accent-dim); }
+    .cc-turn.active { background: var(--accent-dim); }
+    .cc-turn-q {
+      font-size: 13px; color: var(--text); line-height: 1.45;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+      overflow: hidden; word-break: break-word;
+    }
+    .cc-turn.active .cc-turn-q { color: var(--accent); }
+    .cc-turn-a {
+      font-size: 11px; color: var(--muted); line-height: 1.4;
+      display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical;
+      overflow: hidden; word-break: break-word;
+    }
+    .cc-turn-meta { font-size: 10px; color: var(--muted); opacity: .75; }
+
+    /* ---- Terminal search bar ---- */
+    #term-search {
+      position: absolute; top: 8px; right: 10px; z-index: 62;
+      display: none; align-items: center; gap: 3px;
+      background: rgba(0,0,0,0.9); border: 1px solid var(--border);
+      border-radius: 8px; padding: 3px 5px;
+      box-shadow: 0 4px 18px rgba(0,0,0,0.4);
+    }
+    #term-search.open { display: flex; }
+    #term-search input {
+      width: 170px; background: none; border: none; outline: none;
+      color: var(--text); font-family: inherit; font-size: 12px; padding: 5px;
+    }
+    #term-search .sch-count {
+      color: var(--muted); font-size: 11px; min-width: 42px; text-align: center;
+    }
+    #term-search button {
+      background: none; border: none; color: var(--muted); cursor: pointer;
+      font-size: 13px; padding: 5px 6px; border-radius: 4px; font-family: inherit;
+    }
+    #term-search button:hover { color: var(--text); background: var(--act-hover); }
+
     /* ---- Login ---- */
     #login {
       display: flex; justify-content: center; align-items: center; height: var(--vh, 100%);
-      background: #13131b;
+      background: #000000;
     }
     .login-card {
-      background: #1e1e2e; padding: 48px 40px; border-radius: 16px; text-align: center;
+      background: #0a0a0a; padding: 48px 40px; border-radius: 16px; text-align: center;
       box-shadow: 0 16px 48px rgba(0,0,0,0.4); width: 380px; max-width: 90vw;
     }
     .login-card .logo { font-size: 28px; color: var(--accent); font-weight: 500; margin-bottom: 8px; }
@@ -221,13 +865,13 @@
     .login-card .row { display: flex; gap: 8px; }
     .login-card input {
       flex: 1; padding: 10px 14px; border: 1px solid var(--border); border-radius: 8px;
-      background: #13131b; color: var(--text); font-size: 14px; outline: none;
+      background: #0a0a0a; color: var(--text); font-size: 14px; outline: none;
       font-family: inherit; transition: border-color 0.15s;
     }
     .login-card input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px var(--accent-dim); }
     .login-card button {
       padding: 10px 20px; border: none; border-radius: 8px;
-      background: var(--accent); color: #13131b; font-size: 14px; font-weight: 600;
+      background: var(--accent); color: #000000; font-size: 14px; font-weight: 600;
       cursor: pointer; font-family: inherit; transition: opacity 0.15s;
     }
     .login-card button:hover { opacity: 0.9; }
@@ -242,15 +886,13 @@
       .login-card .logo { font-size: 24px; }
       .login-card .row { flex-direction: column; }
       .login-card button { padding: 12px; }
-      /* Tabs: bigger touch targets; the × close button is hover-only on
-         desktop, so on touch (no hover) it must be always visible or tabs
-         can't be closed. */
-      .tablist { gap: 4px; padding: 0 2px; overscroll-behavior-x: contain; -webkit-overflow-scrolling: touch; }
-      .tab { padding: 6px 6px 6px 10px; max-width: 130px; }
-      .tab .tname { font-size: 13px; }
-      .tab .del-btn { opacity: 1; width: 22px; height: 22px; font-size: 15px; }
+      /* On mobile the inline tab strip + its × are hidden; tabs are
+         switched from the ☰ sidebar drawer instead. */
+      .tb-tabs { display: flex; }
+      .tablist, .tab-new, .tb-sep { display: none; }
       .tab-new { width: 30px; height: 30px; font-size: 18px; }
       .tb-btn { width: 32px; height: 32px; font-size: 18px; }
+      .tb-close { display: flex; }
     }
   </style>
 </head>
@@ -264,51 +906,177 @@
         <button id="connect-btn">Enter</button>
       </div>
       <div class="error" id="error-msg"></div>
-      <div id="dbg" style="margin-top:16px;padding:10px;background:#13131b;border:1px solid #292e42;border-radius:8px;font-size:11px;color:#f7768e;font-family:monospace;word-break:break-all;">Loading...</div>
+      <div id="dbg" style="margin-top:16px;padding:10px;background:#0a0a0a;border:1px solid #2a2a2a;border-radius:8px;font-size:11px;color:#f7768e;font-family:monospace;word-break:break-all;">Loading...</div>
     </div>
   </div>
 
   <div id="app" style="display:none">
+    <div id="readonly-banner">只读共享 · 输入已禁用</div>
     <div id="toolbar">
+      <button class="tb-btn tb-tabs" id="tabs-btn" title="标签页">☰</button>
       <div class="tablist" id="tab-list"></div>
       <button class="tab-new" id="new-btn" title="New Terminal">+</button>
       <span class="tb-sep"></span>
       <div class="sel-wrap">
         <select class="tb-sel" id="theme-sel"></select>
       </div>
-      <button class="tb-btn" id="upload-btn" title="上传文件">⤴</button>
-      <button class="tb-btn" id="download-btn" title="下载文件">⤓</button>
+      <button class="tb-btn" id="cc-btn" title="Claude 状态与历史">◧</button>
+      <button class="tb-btn" id="search-btn" title="搜索 (Alt+F)">⌕</button>
+      <button class="tb-btn" id="files-btn" title="文件管理">▤</button>
       <button class="tb-btn" id="fit-btn" title="自动适配窗口大小">⤢</button>
+      <button class="tb-btn tb-close" id="close-btn" title="关闭当前标签">✕</button>
       <div class="tb-status" id="status-dot"></div>
     </div>
     <div id="main">
       <div id="terminal-wrap">
         <div id="terminal"></div>
+        <!-- Mobile tab sidebar (drawer) -->
+        <div id="tab-drawer">
+          <div class="td-head">
+            <span class="td-title">标签页</span>
+            <button class="td-new" title="新建终端">+</button>
+            <button class="td-close" title="关闭">✕</button>
+          </div>
+          <div class="td-list" id="td-list"></div>
+        </div>
+        <div id="td-overlay"></div>
         <!-- Hidden input for mobile keyboard & clipboard -->
         <textarea id="mobile-input" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" data-gramm="false"></textarea>
-        <input type="file" id="file-input" multiple style="display:none">
         <div id="menu-group">
           <div id="key-pop">
             <div class="kp-item" data-key="PASTE" title="粘贴">粘贴</div>
             <div class="kp-item" data-key="BS" title="删除（长按）">⌫</div>
             <div class="kp-item" data-key="UP" title="上">↑</div>
             <div class="kp-item" data-key="DOWN" title="下">↓</div>
+            <div class="kp-item" data-key="PGUP" title="向上翻一页（滚动回看输出）">PgUp</div>
+            <div class="kp-item" data-key="PGDN" title="向下翻一页">PgDn</div>
             <div class="kp-item" data-key="LEFT" title="左">←</div>
             <div class="kp-item" data-key="RIGHT" title="右">→</div>
             <div class="kp-item" data-key="TAB" title="Tab">Tab</div>
             <div class="kp-item" data-key="ESC" title="Esc">Esc</div>
             <div class="kp-item" data-key="CTRLC" title="Ctrl+C 中断">^C</div>
+            <div class="kp-item" data-key="CTRLO" title="Ctrl+O 打开详细记录">Ctrl+O</div>
+            <div class="kp-item" data-key="IMAGE" title="上传图片并插入路径">图</div>
+            <div class="kp-item" data-key="THEME" title="切换主题">☾</div>
           </div>
           <div id="mobile-paste-btn" title="菜单">≡</div>
         </div>
         <div id="copy-toast"></div>
+        <!-- Mobile paste fallback (no Clipboard API over plain HTTP) -->
+        <div id="paste-box">
+          <div class="pb-head">
+            <span>粘贴内容</span>
+            <button id="pb-cancel" title="关闭">✕</button>
+          </div>
+          <textarea id="paste-area" placeholder="长按此处选择「粘贴」，或直接输入…"
+                    autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+          <button id="pb-send">发送到终端</button>
+        </div>
+        <!-- Terminal search -->
+        <div id="term-search">
+          <input id="search-input" placeholder="搜索终端" autocomplete="off"
+                 autocorrect="off" autocapitalize="off" spellcheck="false">
+          <span class="sch-count" id="search-count"></span>
+          <button id="search-prev" title="上一个 (Shift+Enter)">↑</button>
+          <button id="search-next" title="下一个 (Enter)">↓</button>
+          <button id="search-close" title="关闭 (Esc)">✕</button>
+        </div>
+        <!-- Claude Code status / history drawer -->
+        <div id="cc-overlay"></div>
+        <div id="cc-drawer">
+          <div class="cc-head">
+            <span class="cc-title" id="cc-title">Claude Code</span>
+            <button class="cc-hbtn" id="cc-refresh" title="刷新">⟳</button>
+            <button class="cc-hbtn" id="cc-close" title="关闭">✕</button>
+          </div>
+          <div class="cc-tabbar" id="cc-tabbar">
+            <button class="cc-tab" data-pane="status">状态</button>
+            <button class="cc-tab" data-pane="history">历史</button>
+            <button class="cc-tab" data-pane="chat">对话</button>
+            <button class="cc-tab" data-pane="system">系统</button>
+            <button class="cc-tab" data-pane="config">配置</button>
+            <button class="cc-tab" data-pane="files">文件</button>
+          </div>
+          <div class="cc-body" id="cc-body">
+            <div class="cc-pane" data-pane="status">
+              <div id="cc-status"></div>
+              <div class="cc-section-title" id="cc-tabs-title">标签页</div>
+              <div id="cc-tabs"></div>
+            </div>
+            <div class="cc-pane" data-pane="history">
+              <input id="cc-hist-search" placeholder="搜索历史…" autocomplete="off"
+                     autocorrect="off" autocapitalize="off" spellcheck="false">
+              <div id="cc-history"></div>
+            </div>
+            <div class="cc-pane" data-pane="chat">
+              <div class="cc-chat-hint">当前标签的对话 · 点击跳转到终端中对应回答</div>
+              <div id="cc-chat"></div>
+            </div>
+            <div class="cc-pane" data-pane="system">
+              <div id="cc-system"></div>
+            </div>
+            <div class="cc-pane" data-pane="config">
+              <div id="cc-config"></div>
+            </div>
+            <div class="cc-pane" data-pane="files">
+              <div id="fm" tabindex="-1">
+                <div id="fm-head">
+                  <button class="fm-btn" id="fm-up" title="上级目录">↑</button>
+                  <span id="fm-path"></span>
+                  <button class="fm-btn" id="fm-refresh" title="刷新">⟳</button>
+                </div>
+                <div id="fm-actions">
+                  <button class="fm-btn" id="fm-mkdir" title="新建文件夹">+目录</button>
+                  <button class="fm-btn" id="fm-upload" title="上传到此目录">上传</button>
+                  <button class="fm-btn" id="fm-staging" title="暂存区（粘贴/拖入的图片）">暂存</button>
+                  <button class="fm-btn" id="fm-download" title="下载选中的文件" disabled>下载</button>
+                </div>
+                <div id="fm-list"></div>
+                <div class="fm-drop">拖放文件以上传到此目录</div>
+                <input type="file" id="fm-file-input" multiple style="display:none">
+              </div>
+            </div>
+          </div>
+        </div>
+        <!-- Jump to newest output when scrolled up -->
+        <button id="jump-bottom" title="回到底部" aria-label="回到底部">⇣</button>
+        <!-- Selection handles + action bar (mobile long-press text selection) -->
+        <div id="sel-overlay">
+          <div class="sel-handle" id="sel-h-a"></div>
+          <div class="sel-handle" id="sel-h-b"></div>
+          <div id="sel-bar">
+            <button class="sel-copy" id="sel-copy">复制</button>
+            <button class="sel-cancel" id="sel-cancel">✕</button>
+          </div>
+        </div>
       </div>
     </div>
+  </div>
+
+  <!-- Close-tab confirmation dialog -->
+  <div id="confirm-mask">
+    <div id="confirm-box">
+      <div id="confirm-msg"></div>
+      <div class="confirm-actions">
+        <button id="confirm-cancel">取消</button>
+        <button id="confirm-ok" class="confirm-ok">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Desktop context menu -->
+  <div id="ctx-menu">
+    <button data-cmd="copy">复制</button>
+    <button data-cmd="paste">粘贴</button>
+    <button data-cmd="selectall">全选</button>
+    <button data-cmd="clear">清屏</button>
+    <button data-cmd="search">搜索…</button>
   </div>
 
   <script src="xterm/xterm.min.js"></script>
   <script src="xterm/addon-fit.min.js"></script>
   <script src="xterm/addon-webgl.min.js"></script>
   <script src="main.js"></script>
+
 </body>
 </html>
